@@ -10,6 +10,7 @@ import { signSession, verifySession, bearerFrom } from './lib/auth.js';
 import { signT1, signT2, signT4, signServiceToken, verifyJwt } from './lib/jwt.js';
 import { startDeploy, getDeployStatus } from './lib/deploy.js';
 import { createKeyring, verifyServiceLocal } from './lib/keyring.js';
+import { checkImage, checkText, extractMultipartFile, IMG_MAX_BYTES } from './seccheck.js';
 
 loadDotEnv();
 
@@ -38,6 +39,15 @@ const CFG = {
   // 独立部署的 Web 客户端域名白名单（CORS 放行）。逗号分隔，需带 scheme 且不带结尾斜杠，
   // 例：https://family.inkspcl.com。留空=不放行任何跨域请求（保持同源托管时期的行为）。
   corsOrigins: (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
+  // ---- 内容安全（小程序审核整改：UGC 内容检测）----
+  // 图片走 img_sec_check、文本走 msg_sec_check v2，均由网关（持 appid/secret）调用。
+  // SEC_ENABLED=0 可临时整体关闭；SEC_FAIL_OPEN=1 表示检测服务异常时放行（默认 0=拦截，
+  // 即 fail-closed，避免检测不可用时违规内容入库）。改动后需重启网关生效。
+  secEnabled: (process.env.SEC_ENABLED || '1') !== '0',
+  secFailOpen: (process.env.SEC_FAIL_OPEN || '0') === '1',
+  secScene: Number(process.env.SEC_SCENE || 2),
+  // 图片上传 body 上限（含 multipart 开销），超出直接 413
+  secMaxBodyBytes: Number(process.env.SEC_MAX_BODY_BYTES || 12 * 1024 * 1024),
 };
 
 // 网关密钥环：持有服务密钥 raw_secret 以便为 agent 代签 T3 Bearer。
@@ -189,6 +199,71 @@ function readJson(req) {
   });
 }
 
+// ---- 内容安全：收集请求体（图片上传需要在网关侧缓冲以便送检，随后原样转发）----
+function collectBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limitBytes) {
+        reject(new Error('payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+// 图片上传强制内容安全检测（小程序审核整改）：
+// 缓冲 body → 取出图片 → img_sec_check → 通过才原样转发数据湖，不通过直接拒绝。
+// 前端只收到通用错误（content risk / image too large），微信返回的具体违规标签只写日志。
+async function handleImageUpload(req, res, claims) {
+  const tenantId = claims.tenantId || CFG.tenantId;
+  const ct = req.headers['content-type'] || '';
+
+  let body;
+  try {
+    body = await collectBody(req, CFG.secMaxBodyBytes);
+  } catch {
+    return sendJson(res, 413, { error: 'image too large' });
+  }
+
+  let file = null;
+  if (ct.includes('multipart/form-data')) {
+    file = extractMultipartFile(body, ct, 'file');
+  } else {
+    // 兼容数据湖的 base64 JSON 上传通道
+    try {
+      const j = JSON.parse(body.toString('utf8'));
+      if (j && j.data) file = { data: Buffer.from(j.data, 'base64'), contentType: j.contentType || 'image/jpeg' };
+    } catch { /* 非 JSON，交给下面统一报错 */ }
+  }
+  if (!file || !file.data || !file.data.length) return sendJson(res, 400, { error: 'no file field' });
+  // img_sec_check 官方上限 1MB：超限不送检也不放行（前端已压缩，此处为兜底）
+  if (file.data.length > IMG_MAX_BYTES) return sendJson(res, 413, { error: 'image too large' });
+
+  if (CFG.secEnabled) {
+    let verdict;
+    try {
+      verdict = await checkImage(file.data, file.contentType, { appId: CFG.wxAppId, appSecret: CFG.wxAppSecret });
+    } catch (e) {
+      console.warn('[sec] img check error:', e && e.message);
+      if (!CFG.secFailOpen) return sendJson(res, 503, { error: 'content check unavailable' });
+      verdict = { pass: true, degraded: true };
+    }
+    if (!verdict.pass) {
+      console.warn('[sec] img rejected:', verdict.reason, 'openid=', claims && claims.openid);
+      return sendJson(res, 403, { error: 'content risk' });
+    }
+  }
+
+  proxyToLake(req, res, tenantId, req.url.replace(/^\/api\/data\/?/, ''), body);
+}
+
 // ---- WeChat code2session：用 code 换 openid ----
 async function wechatCode2Session(code) {
   const url = `${CFG.wxCode2Session}?appid=${encodeURIComponent(CFG.wxAppId)}&secret=${encodeURIComponent(CFG.wxAppSecret)}&js_code=${encodeURIComponent(code)}&grant_type=authorization_code`;
@@ -221,7 +296,8 @@ const lakeAgentHttp = new http.Agent({
 
 // ---- 流式反代到数据湖（JSON 和图片上传都走这条） ----
 // restPath 为 /t/{tenantId}/ 之后的资源路径（如 "todos" 或 "family/invite"）。
-function proxyToLake(req, res, tenantId, restPath) {
+// bodyBuf：可选。传入时改发缓冲体（图片送检后原样转发），否则走流式 pipe。
+function proxyToLake(req, res, tenantId, restPath, bodyBuf) {
   const target = new URL(`/t/${encodeURIComponent(tenantId)}/${restPath}`, CFG.dataLakeBase);
 
   const headers = { ...req.headers };
@@ -229,6 +305,10 @@ function proxyToLake(req, res, tenantId, restPath) {
   delete headers['authorization'];
   headers['x-sync-key'] = CFG.internalKey;     // 注入数据湖内部密钥（前端永远拿不到）
   headers['x-user-id'] = req.ctx.openid;        // 注入真实用户身份
+  if (bodyBuf) {
+    delete headers['transfer-encoding'];
+    headers['content-length'] = String(bodyBuf.length);
+  }
 
   const transport = target.protocol === 'https:' ? https : http;
   const agent = target.protocol === 'https:' ? lakeAgentHttps : lakeAgentHttp;
@@ -240,7 +320,8 @@ function proxyToLake(req, res, tenantId, restPath) {
     if (!res.headersSent) sendJson(res, 502, { error: 'data lake unreachable' });
     else res.end();
   });
-  req.pipe(proxyReq);
+  if (bodyBuf) proxyReq.end(bodyBuf);
+  else req.pipe(proxyReq);
 }
 
 // ---- 语义契约路由（G1）：/api/v1/* 对外契约 → 数据湖内部路径 ----
@@ -562,6 +643,59 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // 3s) 内容安全：文本检测（小程序审核整改）。前端在发布文本前调用，
+    //     通过 msg_sec_check v2 判定；对外只回 ok/risky，不回传违规标签。
+    if (path === '/api/sec/msg' && req.method === 'POST') {
+      const token = bearerFrom(req);
+      let claims;
+      try {
+        claims = verifySession(token, CFG.sessionSecret);
+      } catch {
+        sendJson(res, 401, { error: 'unauthorized' });
+        return;
+      }
+      let body;
+      try {
+        body = await collectBody(req, 256 * 1024);
+      } catch {
+        sendJson(res, 413, { error: 'payload too large' });
+        return;
+      }
+      let j = {};
+      try {
+        j = JSON.parse(body.toString('utf8') || '{}');
+      } catch {
+        sendJson(res, 400, { error: 'bad json' });
+        return;
+      }
+      const content = String(j.content || '');
+      if (!CFG.secEnabled || !content.trim()) {
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      try {
+        const v = await checkText(content, claims.openid, {
+          appId: CFG.wxAppId,
+          appSecret: CFG.wxAppSecret,
+          scene: CFG.secScene,
+        });
+        if (!v.pass) {
+          console.warn('[sec] text rejected:', v.reason, 'openid=', claims.openid);
+          sendJson(res, 200, { ok: false, risky: true });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+      } catch (e) {
+        console.warn('[sec] text check error:', e && e.message);
+        if (!CFG.secFailOpen) {
+          sendJson(res, 200, { ok: false, service: true });
+          return;
+        }
+        sendJson(res, 200, { ok: true, degraded: true });
+      }
+      return;
+    }
+
     // 4) 数据反代：所有小程序数据请求都经过这里
     if (path.startsWith('/api/data/')) {
       const token = bearerFrom(req);
@@ -573,6 +707,11 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       req.ctx = { openid: claims.openid };
+      // 图片上传：先做内容安全检测，通过后才转发数据湖（违规/检测不可用则拒绝入库）
+      if (/^\/api\/data\/img(\/|\?|$)/.test(path) && req.method === 'POST') {
+        await handleImageUpload(req, res, claims);
+        return;
+      }
       proxyToLake(req, res, claims.tenantId || CFG.tenantId, req.url.replace(/^\/api\/data\/?/, ''));
       return;
     }
