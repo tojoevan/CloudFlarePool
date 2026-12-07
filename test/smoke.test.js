@@ -97,11 +97,48 @@ test('archive + family/shared aggregation', async () => {
   assert.equal(r.body.archive[0].payload.title, '旧任务');
 });
 
-test('tasks document per user', async () => {
-  let r = await jres(await req('PUT', '/t/weijiashi/tasks', { headers: { 'X-User-Id': 'u1' }, body: { sections: [{ name: '工作', items: [] }] } }));
+// 2026-09-03 起「整篇 sections 文档」（PUT 整个 body 到 /tasks）已被「按项独立存储」替代：
+// 每个事务是一行，带 room 分组 / shared / co_edit，可与 todos 同构聚合。旧用例仍在
+// 断言已下线的文档契约（PUT /tasks 直接 404），这里改为按项隔离的口径。
+test('tasks: per-item rows, per-user isolation', async () => {
+  await jres(await req('POST', '/tenants', { body: { tenant_id: 'weijiashi', appid: 'wx_x', name: '微家事' } }));
+
+  let r = await jres(
+    await req('POST', '/t/weijiashi/tasks', {
+      headers: { 'X-User-Id': 'u1' },
+      body: { id: 'tk1', title: '换空调滤网', room: '客厅', meta: { done: false } },
+    })
+  );
   assert.equal(r.status, 200);
+  assert.equal(r.body.owner, 'u1', 'owner comes from identity header, not body');
+
+  // 自己看得到，且 JSON 列读出来是对象（不是原始字符串）
   r = await jres(await req('GET', '/t/weijiashi/tasks', { headers: { 'X-User-Id': 'u1' } }));
-  assert.equal(r.body.sections.length, 1);
+  assert.equal(r.status, 200);
+  const mine = r.body.find((x) => x.id === 'tk1');
+  assert.ok(mine, 'owner must see own task');
+  assert.deepEqual(mine.meta, { done: false }, 'meta parsed on read');
+  assert.equal(mine.room, '客厅', 'room grouping preserved');
+
+  // 默认 owner=me：别人看不到
+  r = await jres(await req('GET', '/t/weijiashi/tasks', { headers: { 'X-User-Id': 'u2' } }));
+  assert.equal(r.body.some((x) => x.id === 'tk1'), false, 'other user must not see it by default');
+
+  // ?owner= 可显式按成员聚合（家庭共享流走这条）
+  r = await jres(await req('GET', '/t/weijiashi/tasks?owner=u1', { headers: { 'X-User-Id': 'u2' } }));
+  assert.ok(r.body.some((x) => x.id === 'tk1'), 'explicit owner filter aggregates');
+
+  // 非 owner 且未开协作编辑 -> 403；owner 改得动
+  r = await jres(await req('PUT', '/t/weijiashi/tasks/tk1', { headers: { 'X-User-Id': 'u2' }, body: { title: '篡改' } }));
+  assert.equal(r.status, 403, 'non-owner without co_edit must be rejected');
+  r = await jres(await req('PUT', '/t/weijiashi/tasks/tk1', { headers: { 'X-User-Id': 'u1' }, body: { title: '换滤网（客厅）' } }));
+  assert.equal(r.status, 200);
+
+  // 删除同样只限 owner
+  r = await jres(await req('DELETE', '/t/weijiashi/tasks/tk1', { headers: { 'X-User-Id': 'u2' } }));
+  assert.equal(r.status, 403, 'non-owner must not delete');
+  r = await jres(await req('DELETE', '/t/weijiashi/tasks/tk1', { headers: { 'X-User-Id': 'u1' } }));
+  assert.equal(r.status, 200);
 });
 
 test('image upload + fetch (R2)', async () => {
@@ -543,12 +580,18 @@ test('Phase3: T2 token cannot reach /admin (403)', async () => {
 });
 
 // ===== Phase 3 (B3): T4 admin — Account & Key Center =====
-test('Phase3: T4 lists users of own tenant + disable/enable', async () => {
+// 列表按隐私设计脱敏邮箱（maskText：留首字符），旧用例断言明文会红。口径改为：
+// 按 id 认人 + 断言一定是脱敏形态 + 明文永不出现在响应里。
+test('Phase3: T4 lists users of own tenant (email masked) + disable/enable', async () => {
   await jres(await req('POST', '/tenants', { body: { tenant_id: 'weijiashi', app_id: 'weijiashi', name: '微家事' } }));
   const db = await mf.getD1Database('DB');
   await db
     .prepare('INSERT INTO users (id, tenant_id, email, status, provider, created_at) VALUES (?,?,?,?,?,?)')
     .bind('u_adm_1', 'weijiashi', 'member@weijiashi.app', 'active', 'native', Date.now())
+    .run();
+  await db
+    .prepare('INSERT INTO users (id, tenant_id, email, status, provider, created_at) VALUES (?,?,?,?,?,?)')
+    .bind('u_foreign', 'othercorp', 'foreign@othercorp.app', 'active', 'native', Date.now())
     .run();
 
   const t4 = signT4({ sub: 'adm1', role: 'tenant', appId: 'weijiashi', tenantId: 'weijiashi', privateKeyPem: PRIV_PEM });
@@ -556,7 +599,14 @@ test('Phase3: T4 lists users of own tenant + disable/enable', async () => {
   let r = await jres(await mf.dispatchFetch(BASE + '/admin/users', { method: 'GET', headers: { Authorization: 'Bearer ' + t4 } }));
   assert.equal(r.status, 200);
   assert.ok(Array.isArray(r.body));
-  assert.ok(r.body.some((u) => u.email === 'member@weijiashi.app'), 'seeded user must appear');
+  const seeded = r.body.find((u) => u.id === 'u_adm_1');
+  assert.ok(seeded, 'seeded user must appear');
+  assert.match(seeded.email, /^m\*+$/, `email must be masked, got ${seeded.email}`);
+  assert.ok(
+    !r.body.some((u) => String(u.email ?? '').includes('@')),
+    'no domain part may leak from the user list'
+  );
+  assert.ok(!r.body.some((u) => u.id === 'u_foreign'), 'other tenants must not be listed');
 
   r = await jres(
     await mf.dispatchFetch(BASE + '/admin/users/u_adm_1/status', {
@@ -578,7 +628,19 @@ test('Phase3: T4 lists users of own tenant + disable/enable', async () => {
   );
   assert.equal(r.status, 200);
 
-  await db.prepare('DELETE FROM users WHERE id=?').bind('u_adm_1').run();
+  // 跨租户改状态必须被拒（列表不显示只是 UI，接口本身也要收口）
+  r = await jres(
+    await mf.dispatchFetch(BASE + '/admin/users/u_foreign/status', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + t4, 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'disabled' }),
+    })
+  );
+  assert.equal(r.status, 404, 'cross-tenant status change must be rejected');
+  row = await db.prepare('SELECT status FROM users WHERE id=?').bind('u_foreign').first();
+  assert.equal(row.status, 'active', 'foreign user must be untouched');
+
+  await db.prepare('DELETE FROM users WHERE id IN (?,?)').bind('u_adm_1', 'u_foreign').run();
 });
 
 test('Phase3: T4 lists + issues + revokes service keys', async () => {
@@ -674,73 +736,93 @@ test('Phase3: T4 self password change (wrong old -> 401, correct old -> 200)', a
 });
 
 // ===== Phase 3 (B3): T4 Data Browser & Content Management =====
-test('Phase3: T4 data browser lists, searches, edits, deletes own-tenant rows', async () => {
+// 数据浏览按隐私设计分了两级权限（旧用例全用 tenant 令牌，改/删必然 403）：
+//   tenant   —— 可列表/搜索/导出，但**只读**且内容打码（title 留首字符、JSON 列整体 [已隐藏]）
+//   platform —— 可改可删，单行详情回填原文（编辑表单需要真值）
+// 因此断言拆成两段，两段都是必须守住的不变量：脱敏不能退化成明文，越权不能放开。
+test('Phase3: T4 data browser — tenant 只读且脱敏 / platform 可改可删', async () => {
   await jres(await req('POST', '/tenants', { body: { tenant_id: 'weijiashi', app_id: 'weijiashi', name: '微家事' } }));
   await jres(await req('POST', '/t/weijiashi/todos', { headers: { 'X-User-Id': 'u1' }, body: { id: 'db1', title: 'browse-me', tag: 'shop' } }));
   await jres(await req('POST', '/t/weijiashi/archive', { headers: { 'X-User-Id': 'u1' }, body: { id: 'db_a1', type: 'todo', payload: { title: '旧' } } }));
 
-  const t4 = signT4({ sub: 'adm1', role: 'tenant', appId: 'weijiashi', tenantId: 'weijiashi', privateKeyPem: PRIV_PEM });
-  const hdr = { Authorization: 'Bearer ' + t4 };
+  const ten = signT4({ sub: 'adm1', role: 'tenant', appId: 'weijiashi', tenantId: 'weijiashi', privateKeyPem: PRIV_PEM });
+  const plat = signT4({ sub: 'adm_plat', role: 'platform', appId: 'weijiashi', tenantId: 'weijiashi', privateKeyPem: PRIV_PEM });
+  const tenHdr = { Authorization: 'Bearer ' + ten };
+  const platHdr = { Authorization: 'Bearer ' + plat, 'content-type': 'application/json' };
 
-  // list todos
-  let r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos?limit=20', { method: 'GET', headers: hdr }));
+  // ---- tenant：列表 / 搜索 / 导出（均脱敏）----
+  let r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos?limit=20', { method: 'GET', headers: tenHdr }));
   assert.equal(r.status, 200);
   assert.equal(r.body.table, 'todos');
-  assert.ok(r.body.rows.some((x) => x.id === 'db1'), 'seeded todo must be listed');
+  const listed = r.body.rows.find((x) => x.id === 'db1');
+  assert.ok(listed, 'seeded todo must be listed');
   assert.equal(typeof r.body.total, 'number');
+  assert.match(listed.title, /^b\*+$/, `tenant sees masked title, got ${listed.title}`);
+  assert.equal(listed.meta, '[已隐藏]', 'json columns are hidden as a whole, not partially');
 
-  // search by title
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos?q=browse', { method: 'GET', headers: hdr }));
+  // 搜索走原文列，不受脱敏影响
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos?q=browse', { method: 'GET', headers: tenHdr }));
   assert.equal(r.status, 200);
-  assert.ok(r.body.rows.some((x) => x.id === 'db1'), 'search must find the row');
+  assert.ok(r.body.rows.some((x) => x.id === 'db1'), 'search must still find the row');
+  assert.ok(!r.body.rows.some((x) => String(x.title).includes('browse-me')), 'search result must stay masked');
 
-  // export (respects q filter + tenant scope)
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/export?q=browse', { method: 'GET', headers: hdr }));
+  // 导出同样脱敏，且尊重 q 过滤
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/export?q=browse', { method: 'GET', headers: tenHdr }));
   assert.equal(r.status, 200);
   assert.equal(r.body.count, 1, 'export must respect q filter');
   assert.equal(r.body.rows[0].id, 'db1');
   assert.equal(r.body.truncated, false);
+  assert.ok(!JSON.stringify(r.body.rows).includes('browse-me'), 'export must not leak plaintext');
 
-  // unknown table -> 404
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/nope', { method: 'GET', headers: hdr }));
+  // 单行详情对 tenant 也脱敏（防其借详情绕过列表脱敏）
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'GET', headers: tenHdr }));
+  assert.equal(r.status, 200);
+  assert.match(r.body.title, /^b\*+$/, 'single-row detail must stay masked for tenant');
+
+  // 未知表 -> 404（白名单）
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/nope', { method: 'GET', headers: tenHdr }));
   assert.equal(r.status, 404, 'unknown table must 404 (allowlist)');
 
-  // edit todo (title + json meta)
-  r = await jres(
-    await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', {
-      method: 'PUT',
-      headers: { ...hdr, 'content-type': 'application/json' },
-      body: JSON.stringify({ title: 'browse-me-edited', meta: { done: true } }),
-    })
-  );
-  assert.equal(r.status, 200);
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos?q=edited', { method: 'GET', headers: hdr }));
-  const row = r.body.rows.find((x) => x.id === 'db1');
-  assert.equal(row.title, 'browse-me-edited', 'title must be updated');
-  assert.deepEqual(row.meta, { done: true }, 'json column must be parsed on read');
+  // tenant 改/删业务数据 -> 403（且行必须原样）
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', {
+    method: 'PUT', headers: { ...tenHdr, 'content-type': 'application/json' }, body: JSON.stringify({ title: '篡改' }),
+  }));
+  assert.equal(r.status, 403, 'tenant must not edit business rows');
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'DELETE', headers: tenHdr }));
+  assert.equal(r.status, 403, 'tenant must not delete business rows');
 
-  // single-row read (used by the editor)
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'GET', headers: hdr }));
+  // ---- platform：改 / 删 ----
+  // 列表仍脱敏，但行可见（?tid= 显式限定租户）
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos?tid=weijiashi&limit=20', { method: 'GET', headers: platHdr }));
   assert.equal(r.status, 200);
-  assert.equal(r.body.title, 'browse-me-edited');
-  assert.deepEqual(r.body.meta, { done: true });
+  assert.ok(r.body.rows.some((x) => x.id === 'db1'), 'platform sees the row');
 
-  // tasks_doc is read-only -> PUT rejected
-  r = await jres(
-    await mf.dispatchFetch(BASE + '/admin/rows/tasks_doc/x', {
-      method: 'PUT',
-      headers: { ...hdr, 'content-type': 'application/json' },
-      body: JSON.stringify({ sections: [] }),
-    })
-  );
+  // 单行详情给原文（编辑表单要回填，存成 "b*****" 就毁了）
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'GET', headers: platHdr }));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.title, 'browse-me', 'platform detail must be unmasked for editing');
+
+  // 编辑（title + json meta），再读回验证
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', {
+    method: 'PUT', headers: platHdr, body: JSON.stringify({ title: 'browse-me-edited', meta: { done: true } }),
+  }));
+  assert.equal(r.status, 200);
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'GET', headers: platHdr }));
+  assert.equal(r.body.title, 'browse-me-edited', 'title must be updated');
+  assert.deepEqual(r.body.meta, { done: true }, 'json column must be parsed on read');
+
+  // 只读表（tasks_doc）即使 platform 也拒绝写
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks_doc/x', {
+    method: 'PUT', headers: platHdr, body: JSON.stringify({ sections: [] }),
+  }));
   assert.equal(r.status, 400, 'read-only table must reject PUT');
 
-  // delete + gone
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'DELETE', headers: hdr }));
+  // 删除 + 二次删除 404
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'DELETE', headers: platHdr }));
   assert.equal(r.status, 200);
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/archive_items/db_a1', { method: 'DELETE', headers: hdr }));
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/archive_items/db_a1', { method: 'DELETE', headers: platHdr }));
   assert.equal(r.status, 200);
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'DELETE', headers: hdr }));
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', { method: 'DELETE', headers: platHdr }));
   assert.equal(r.status, 404, 'deleted row must 404 on second delete');
 });
 
