@@ -541,6 +541,8 @@ adminRoute.post('/accounts/:id/reset', async (c) => {
 // 注：`tasks_doc`（整篇 sections 文档，2026-09-03 起被 `tasks` 按项存储取代）
 // 已于 2026-12-08 从白名单与建表中删除 —— 它是死表，全仓无写入路径，唯一一行
 // 历史数据早已迁入 `tasks`（存档 backups/tasks_doc-drop-20261208.sql）。
+// 2026-12-08 同时把活表 `tasks` 补入白名单：它是微家事「家事清单」的当前唯一
+// 写入路径（按项一行，room 作物品分组），此前只管统计、无法浏览排障。
 
 const ROW_TABLES = {
   todos: {
@@ -552,6 +554,16 @@ const ROW_TABLES = {
     maskCols: ['title', 'meta'], // 标题/正文打码
     key: 'id',
     familyIdCol: 'family_id', // ?fam= 按家庭过滤（共享待办挂家庭）
+  },
+  tasks: {
+    label: '家事',
+    cols: ['id', 'owner_openid', 'tenant_id', 'title', 'meta', 'tag', 'dot', 'shared', 'co_edit', 'family_id', 'room', 'updated_at'],
+    searchable: ['title'],
+    editable: ['title', 'meta', 'tag', 'dot', 'shared', 'family_id', 'room'],
+    jsonCols: ['meta'],
+    maskCols: ['title', 'meta', 'room'], // 标题/正文/物品名打码（room 也是家事内容）
+    key: 'id',
+    familyIdCol: 'family_id', // ?fam= 按家庭过滤（共享家事挂家庭）
   },
   archive_items: {
     label: '归档',

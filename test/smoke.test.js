@@ -794,6 +794,38 @@ test('Phase3: T4 data browser — tenant 只读且脱敏 / platform 可改可删
   r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks_doc', { method: 'GET', headers: tenHdr }));
   assert.equal(r.status, 404, 'dropped table must not be browsable');
 
+  // 活表 tasks 必须可浏览（2026-12-08 补入白名单）：家事清单的唯一写入路径，
+  // 此前只在 /admin/stats 计数、无法排障。room 也是家事内容，须按 maskCols 打码。
+  await req('POST', '/t/weijiashi/tasks', {
+    headers: { 'X-User-Id': 'u1' },
+    body: { id: 'adm_tk1', title: '空调滤网清洗', meta: { text: '客厅空调 · 今天', done: false }, tag: '保养', room: '客厅空调' },
+  });
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks?limit=20', { method: 'GET', headers: tenHdr }));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.table, 'tasks');
+  assert.equal(r.body.label, '家事');
+  const tkRow = r.body.rows.find((x) => x.id === 'adm_tk1');
+  assert.ok(tkRow, 'live tasks rows must be browsable');
+  assert.match(tkRow.title, /^空\*+$/, `tenant sees masked task title, got ${tkRow.title}`);
+  assert.match(tkRow.room, /^客\*+$/, `room is content too, must be masked, got ${tkRow.room}`);
+  assert.equal(tkRow.meta, '[已隐藏]');
+
+  // platform 单行详情给原文（编辑表单回填），且 meta 已解析为对象
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks/adm_tk1', { method: 'GET', headers: platHdr }));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.title, '空调滤网清洗');
+  assert.equal(r.body.room, '客厅空调');
+  assert.equal(typeof r.body.meta, 'object', 'meta must arrive parsed for edit form');
+
+  // room 是可编辑字段（排障时修分组），PUT 后必须落库
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks/adm_tk1', {
+    method: 'PUT', headers: platHdr, body: JSON.stringify({ room: '主卧空调' }),
+  }));
+  assert.equal(r.status, 200);
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks/adm_tk1', { method: 'GET', headers: platHdr }));
+  assert.equal(r.body.room, '主卧空调', 'editable room must persist');
+  await jres(await req('DELETE', '/t/weijiashi/tasks/adm_tk1', { headers: { 'X-User-Id': 'u1' } }));
+
   // tenant 改/删业务数据 -> 403（且行必须原样）
   r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', {
     method: 'PUT', headers: { ...tenHdr, 'content-type': 'application/json' }, body: JSON.stringify({ title: '篡改' }),

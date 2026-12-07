@@ -4,7 +4,7 @@
 const $ = (s) => document.querySelector(s);
 const API = ''; // 同源网关
 const TOKEN_KEY = 'weijiashi_t4';
-const SPA_VERSION = 'v0.0.3'; // 前端语义版本（随发布维护）
+const SPA_VERSION = 'v0.0.4'; // 前端语义版本（随发布维护）
 
 const getToken = () => localStorage.getItem(TOKEN_KEY);
 const setToken = (t) => localStorage.setItem(TOKEN_KEY, t);
@@ -99,7 +99,7 @@ async function login(e) {
   }
 }
 
-const LABELS = { todos: '待办', tasks: '任务', archives: '归档', users: '用户' };
+const LABELS = { todos: '待办', tasks: '家事', archives: '归档', users: '用户' };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -326,6 +326,12 @@ const DATA_TABLES = {
     label: '待办',
     cols: [['id', 'ID'], ['owner_openid', '归属'], ['tenant_id', '租户'], ['title', '标题'], ['meta', 'meta'], ['tag', '标签'], ['dot', '圆点'], ['shared', '共享'], ['co_edit', '协作'], ['family_id', '家庭'], ['updated_at', '更新']],
     edit: ['title', 'meta', 'tag', 'dot', 'shared', 'family_id'],
+    json: ['meta'],
+  },
+  tasks: {
+    label: '家事',
+    cols: [['id', 'ID'], ['owner_openid', '归属'], ['tenant_id', '租户'], ['title', '标题'], ['meta', 'meta'], ['tag', '标签'], ['dot', '圆点'], ['shared', '共享'], ['co_edit', '协作'], ['family_id', '家庭'], ['room', '物品/分组'], ['updated_at', '更新']],
+    edit: ['title', 'meta', 'tag', 'dot', 'shared', 'family_id', 'room'],
     json: ['meta'],
   },
   archive_items: {

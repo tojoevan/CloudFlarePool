@@ -60,6 +60,26 @@ CREATE TABLE IF NOT EXISTS todos (
 CREATE INDEX IF NOT EXISTS idx_todos_owner ON todos(tenant_id, owner_openid);
 CREATE INDEX IF NOT EXISTS idx_todos_shared ON todos(tenant_id, shared);
 
+-- tasks：微家事「家事清单」按项存储（2026-09-03 起，取代整篇 sections 文档模型），
+-- 一行一条家事，room 作物品/分组维度。运行时建表见 src/lib/schema.js，两边必须对齐。
+CREATE TABLE IF NOT EXISTS tasks (
+  id           TEXT,
+  tenant_id    TEXT,
+  owner_openid TEXT,
+  title        TEXT,
+  meta         TEXT,                    -- JSON: { text, photos, due, done }
+  tag          TEXT,
+  dot          TEXT,                    -- personal | family
+  shared       INTEGER DEFAULT 0,
+  family_id    TEXT,
+  co_edit      INTEGER DEFAULT 0,
+  room         TEXT,                    -- 分组 / 物品名
+  updated_at   INTEGER,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(tenant_id, owner_openid);
+CREATE INDEX IF NOT EXISTS idx_tasks_shared ON tasks(tenant_id, shared);
+
 -- tasks_doc（整篇 sections 文档）已于 2026-12-08 删除：被 tasks 按项存储取代，
 -- 全仓无写入路径。存量库请执行 scripts/migrate-drop-tasks-doc.sql。
 
