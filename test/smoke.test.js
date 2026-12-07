@@ -830,10 +830,10 @@ test('RateLimit: service key over write limit -> 429 (pre-seeded counter)', asyn
     scope: ['data:read', 'data:write'],
   });
 
-  // 预置计数到上限，模拟已达 60 次/分钟
+  // 预置计数到上限，模拟已达 60 次/分钟（**写桶**：读与写各自计数）
   const db = await mf.getD1Database('DB');
   const win = Math.floor(Date.now() / 1000 / 60) * 60;
-  await db.prepare('INSERT INTO rate_limits (bucket_key, window_start, count) VALUES (?, ?, 60)').bind('key:' + issued.body.id, win).run();
+  await db.prepare('INSERT INTO rate_limits (bucket_key, window_start, count) VALUES (?, ?, 60)').bind('key:' + issued.body.id + ':w', win).run();
 
   const r = await mf.dispatchFetch(BASE + '/t/weijiashi/todos', {
     method: 'POST',
@@ -844,7 +844,33 @@ test('RateLimit: service key over write limit -> 429 (pre-seeded counter)', asyn
   const ra = r.headers.get('retry-after');
   assert.ok(ra && /^\d+$/.test(ra) && Number(ra) >= 1 && Number(ra) <= 60, `429 must carry a valid retry-after (got ${ra})`);
 
-  await db.prepare('DELETE FROM rate_limits WHERE bucket_key = ?').bind('key:' + issued.body.id).run();
+  await db.prepare('DELETE FROM rate_limits WHERE bucket_key = ?').bind('key:' + issued.body.id + ':w').run();
+});
+
+test('RateLimit: 读计数吃满 60 次不会挡住写（读写分桶）', async () => {
+  const issued = await jres(await req('POST', '/v1/a/weijiashi/keys', { body: { scope: ['data:read', 'data:write'] } }));
+  assert.equal(issued.status, 200);
+  const svc = signServiceToken({
+    serviceId: issued.body.id,
+    rawSecret: issued.body.raw_secret,
+    appId: 'weijiashi',
+    scope: ['data:read', 'data:write'],
+  });
+
+  // 模拟「读请求很多」：把读桶打到 100（超过写上限 60，但远低于读上限 600）。
+  // 共用桶的老实现下，这一分钟的写请求会全部 429 —— 这是线上真实踩过的坑。
+  const db = await mf.getD1Database('DB');
+  const win = Math.floor(Date.now() / 1000 / 60) * 60;
+  await db.prepare('INSERT INTO rate_limits (bucket_key, window_start, count) VALUES (?, ?, 100)').bind('key:' + issued.body.id + ':r', win).run();
+
+  const r = await mf.dispatchFetch(BASE + '/t/weijiashi/todos', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + svc, 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'read-burst-should-not-block-write' }),
+  });
+  assert.equal(r.status, 200, '读高峰不得把写请求挡掉');
+
+  await db.prepare('DELETE FROM rate_limits WHERE bucket_key IN (?, ?)').bind('key:' + issued.body.id + ':r', 'key:' + issued.body.id + ':w').run();
 });
 
 // ===== 家庭（多家庭模型，每人最多 3 个）=====

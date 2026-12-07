@@ -163,7 +163,13 @@ export const CREATE_STATEMENTS = [
     prev_kid      TEXT,                   -- rotation grace period (7d)
     prev_secret   TEXT,                   -- SHA-256(prev raw_secret); NULL after grace
     created_at    INTEGER,
-    revoked_at    INTEGER
+    revoked_at    INTEGER,
+    -- 运营元数据（scripts/migrate-keys-meta.sql 为存量库补列；新库在这条 CREATE 里就有）。
+    -- 签发路由是无条件 INSERT 这几列的，所以建表必须包含它们，否则新装环境第一次签发就 500。
+    label         TEXT,
+    note          TEXT,
+    used_by       TEXT,
+    expires_at    INTEGER
   )`,
 
   `CREATE TABLE IF NOT EXISTS admin_accounts (

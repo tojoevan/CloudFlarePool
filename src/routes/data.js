@@ -49,7 +49,12 @@ dataRoute.use('*', async (c, next) => {
       return c.json({ error: `forbidden: scope '${required}' required for ${m}` }, 403);
     }
     // 滥用防护：每个服务密钥 读 600/分、写 60/分
-    const rl = await rateLimit(c, `key:${c.get('userId')}`, { limit: isWrite ? 60 : 600 });
+    //
+    // ⚠️ 读与写必须是**两个桶**（`:r` / `:w`）。共用 `key:<id>` 时，读的上限（600）远高于
+    // 写的上限（60），于是任何阅读高峰都会把同一个计数器推过 60 —— 之后这一分钟内的
+    // **所有写请求**都被 429，即使系统根本没在滥用。线上表现就是「有人在看站点，
+    // 后台任务/用户发帖就写不进去」，且 429 还掩盖了真实原因（看着像预算/内容问题）。
+    const rl = await rateLimit(c, `key:${c.get('userId')}:${isWrite ? 'w' : 'r'}`, { limit: isWrite ? 60 : 600 });
     if (rl) return rl;
   } else if (c.get('userTyp') === 'account') {
     // 账号令牌：写 60/分（读不限，读量大）
