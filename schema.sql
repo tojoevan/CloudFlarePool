@@ -60,13 +60,8 @@ CREATE TABLE IF NOT EXISTS todos (
 CREATE INDEX IF NOT EXISTS idx_todos_owner ON todos(tenant_id, owner_openid);
 CREATE INDEX IF NOT EXISTS idx_todos_shared ON todos(tenant_id, shared);
 
-CREATE TABLE IF NOT EXISTS tasks_doc (
-  tenant_id    TEXT,
-  owner_openid TEXT,
-  sections     TEXT,
-  updated_at   INTEGER,
-  PRIMARY KEY (tenant_id, owner_openid)
-);
+-- tasks_doc（整篇 sections 文档）已于 2026-12-08 删除：被 tasks 按项存储取代，
+-- 全仓无写入路径。存量库请执行 scripts/migrate-drop-tasks-doc.sql。
 
 CREATE TABLE IF NOT EXISTS archive_items (
   id           TEXT,

@@ -6,6 +6,6 @@ SELECT 'tenants'        AS tbl, tenant_id, COUNT(*) AS n FROM tenants        GRO
 UNION ALL
 SELECT 'todos'          AS tbl, tenant_id, COUNT(*) AS n FROM todos          GROUP BY tenant_id
 UNION ALL
-SELECT 'tasks_doc'      AS tbl, tenant_id, COUNT(*) AS n FROM tasks_doc      GROUP BY tenant_id
+SELECT 'tasks'          AS tbl, tenant_id, COUNT(*) AS n FROM tasks          GROUP BY tenant_id
 UNION ALL
 SELECT 'archive_items'  AS tbl, tenant_id, COUNT(*) AS n FROM archive_items  GROUP BY tenant_id;

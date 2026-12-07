@@ -11,6 +11,8 @@ UPDATE tenants
  WHERE tenant_id = 'jiashiben';
 
 -- 2) 业务表租户归属一并迁移（防止历史数据孤儿化、App 读到空）
+--    历史记录：本脚本还迁过 tasks_doc（整篇 sections 文档）。该表已于 2026-12-08
+--    删除（被 tasks 按项存储取代），故此处刻意不再出现 —— 若在旧库上重跑本脚本，
+--    先执行 scripts/migrate-drop-tasks-doc.sql 之前的备份步骤。
 UPDATE todos         SET tenant_id = 'weijiashi' WHERE tenant_id = 'jiashiben';
-UPDATE tasks_doc     SET tenant_id = 'weijiashi' WHERE tenant_id = 'jiashiben';
 UPDATE archive_items SET tenant_id = 'weijiashi' WHERE tenant_id = 'jiashiben';

@@ -358,12 +358,6 @@ const DATA_TABLES = {
     edit: [],
     json: [],
   },
-  tasks_doc: {
-    label: '任务文档',
-    cols: [['tenant_id', '租户'], ['owner_openid', '归属'], ['sections', 'sections'], ['updated_at', '更新']],
-    edit: [],
-    json: ['sections'],
-  },
 };
 
 const dataState = { table: 'todos', q: '', owner: '', tid: '', limit: 20, offset: 0, total: 0 };

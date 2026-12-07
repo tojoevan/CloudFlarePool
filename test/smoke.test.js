@@ -564,6 +564,13 @@ test('Phase3: T4 admin reads /admin/stats for own tenant', async () => {
   assert.equal(r.body.counts.todos, 1, 'stats must reflect seeded todo');
   assert.equal(r.body.tenant.tenant_id, 'weijiashi');
 
+  // 事务计数必须读活的 tasks 表（2026-12-08 前读的是死表 tasks_doc，恒 0）
+  await jres(await req('POST', '/t/weijiashi/tasks', { headers: { 'X-User-Id': 'u1' }, body: { id: 'pa_task1', title: '统计可见' } }));
+  const r2 = await jres(await mf.dispatchFetch(BASE + '/admin/stats', { method: 'GET', headers: { Authorization: 'Bearer ' + t4 } }));
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.counts.tasks, 1, 'stats.tasks must count live tasks rows');
+
+  await jres(await req('DELETE', '/t/weijiashi/tasks/pa_task1', { headers: { 'X-User-Id': 'u1' } }));
   await jres(await req('DELETE', '/t/weijiashi/todos/pa1', { headers: { 'X-User-Id': 'u1' } }));
 });
 
@@ -783,6 +790,10 @@ test('Phase3: T4 data browser — tenant 只读且脱敏 / platform 可改可删
   r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/nope', { method: 'GET', headers: tenHdr }));
   assert.equal(r.status, 404, 'unknown table must 404 (allowlist)');
 
+  // 已删除的死表不能借白名单复活（tasks_doc 2026-12-08 移除）
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks_doc', { method: 'GET', headers: tenHdr }));
+  assert.equal(r.status, 404, 'dropped table must not be browsable');
+
   // tenant 改/删业务数据 -> 403（且行必须原样）
   r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/todos/db1', {
     method: 'PUT', headers: { ...tenHdr, 'content-type': 'application/json' }, body: JSON.stringify({ title: '篡改' }),
@@ -811,9 +822,9 @@ test('Phase3: T4 data browser — tenant 只读且脱敏 / platform 可改可删
   assert.equal(r.body.title, 'browse-me-edited', 'title must be updated');
   assert.deepEqual(r.body.meta, { done: true }, 'json column must be parsed on read');
 
-  // 只读表（tasks_doc）即使 platform 也拒绝写
-  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/tasks_doc/x', {
-    method: 'PUT', headers: platHdr, body: JSON.stringify({ sections: [] }),
+  // 只读表（families，editable 为空）即使 platform 也拒绝写
+  r = await jres(await mf.dispatchFetch(BASE + '/admin/rows/families/x', {
+    method: 'PUT', headers: platHdr, body: JSON.stringify({ name: '改名' }),
   }));
   assert.equal(r.status, 400, 'read-only table must reject PUT');
 

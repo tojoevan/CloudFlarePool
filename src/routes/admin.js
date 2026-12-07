@@ -16,15 +16,16 @@ import { DEFAULT_APP_ID } from '../lib/schema.js';
 const adminRoute = new Hono();
 
 async function countForTenant(db, tenantId) {
-  // Count only tables that exist in the current schema. `tasks` is physically
-  // named `tasks_doc`; `family_groups`/`family_members`/`images` have no
-  // standalone table (family lives in archive_items.family_id, images in R2),
-  // so they are intentionally excluded from the row counts.
+  // Count only tables that exist in the current schema. 事务统计走 `tasks`（按项
+  // 独立存储，2026-09-03 起的模型）；旧表 `tasks_doc`（整篇 document）已于
+  // 2026-12-08 删除，此前这个数字恒为 0。`family_groups`/`family_members`/`images`
+  // 没有独立表（family 落在 archive_items.family_id / families，图片在 R2），
+  // 因此有意不进行数统计。
   const row = await db
     .prepare(
       `SELECT
          (SELECT COUNT(*) FROM todos         WHERE tenant_id = ?) AS todos,
-         (SELECT COUNT(*) FROM tasks_doc     WHERE tenant_id = ?) AS tasks,
+         (SELECT COUNT(*) FROM tasks         WHERE tenant_id = ?) AS tasks,
          (SELECT COUNT(*) FROM archive_items WHERE tenant_id = ?) AS archives,
          (SELECT COUNT(*) FROM users         WHERE tenant_id = ?) AS users`
     )
@@ -535,7 +536,11 @@ adminRoute.post('/accounts/:id/reset', async (c) => {
 // platform 角色可选 ?tid= 过滤（缺省看全部）。
 //   GET    /admin/rows/:table?limit=&offset=&q=&owner=&tid=
 //   PUT    /admin/rows/:table/:id   （仅白名单内的可编辑字段）
-//   DELETE /admin/rows/:table/:id   （tasks_doc 不可删，返回 400）
+//   DELETE /admin/rows/:table/:id   （editable 为空即只读，GET 400）
+//
+// 注：`tasks_doc`（整篇 sections 文档，2026-09-03 起被 `tasks` 按项存储取代）
+// 已于 2026-12-08 从白名单与建表中删除 —— 它是死表，全仓无写入路径，唯一一行
+// 历史数据早已迁入 `tasks`（存档 backups/tasks_doc-drop-20261208.sql）。
 
 const ROW_TABLES = {
   todos: {
@@ -547,15 +552,6 @@ const ROW_TABLES = {
     maskCols: ['title', 'meta'], // 标题/正文打码
     key: 'id',
     familyIdCol: 'family_id', // ?fam= 按家庭过滤（共享待办挂家庭）
-  },
-  tasks_doc: {
-    label: '任务文档',
-    cols: ['tenant_id', 'owner_openid', 'sections', 'updated_at'],
-    searchable: [],
-    editable: [],
-    jsonCols: ['sections'],
-    maskCols: ['sections'], // 事务正文打码
-    key: 'owner_openid',
   },
   archive_items: {
     label: '归档',

@@ -78,17 +78,11 @@ export const CREATE_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_todos_owner ON todos(tenant_id, owner_openid)`,
   `CREATE INDEX IF NOT EXISTS idx_todos_shared ON todos(tenant_id, shared)`,
 
-  `CREATE TABLE IF NOT EXISTS tasks_doc (
-    tenant_id    TEXT,
-    owner_openid TEXT,
-    sections     TEXT,                    -- JSON: the per-user tasks document
-    updated_at   INTEGER,
-    PRIMARY KEY (tenant_id, owner_openid)
-  )`,
-
   // 事务（按项独立存储，可跨家庭成员聚合，支持 room 分组与 co_edit 协作）
   // 2026-09-03 起替代「整篇 sections 文档」模型：每个事务是一项独立行，
   // 与 todos 同构（shared/family_id/co_edit），额外带 room（按物品归并的分组名）。
+  // 旧表 tasks_doc（整篇 document）已于 2026-12-08 删除：全仓无写入路径，仅剩
+  // admin 的只读视图；唯一一行历史数据早已迁入本表，存档见 backups/tasks_doc-drop-20261208.sql。
   `CREATE TABLE IF NOT EXISTS tasks (
     id           TEXT,
     tenant_id    TEXT,
